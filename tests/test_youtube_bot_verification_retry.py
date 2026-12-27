@@ -19,6 +19,7 @@ from app.media.downloader import (
     _download_video_sync,
     _is_youtube_bot_verification,
     _probe_info_sync,
+    _clear_partial_downloads,
     _youtube_bot_retry_opts,
 )
 
@@ -150,3 +151,10 @@ def test_audio_download_retries_after_bot_verification(tmp_path: Path) -> None:
         result = _download_audio_sync(YT_URL, tmp_path)
     assert result == tmp_path / "audio.mp3"
     assert len(calls) == 2
+
+
+def test_clear_partial_downloads_removes_first_attempt_files(tmp_path: Path) -> None:
+    (tmp_path / "media.mp4.part").write_bytes(b"partial")
+    (tmp_path / "media.mp4").write_bytes(b"truncated")
+    _clear_partial_downloads(tmp_path)
+    assert list(tmp_path.iterdir()) == []
