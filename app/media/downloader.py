@@ -374,6 +374,35 @@ def _build_ytdlp_opts(
     return opts
 
 
+def _is_youtube_bot_verification(error: str) -> bool:
+    """True for YouTube's "Sign in to confirm you're not a bot" wall."""
+    err = error.lower()
+    return "sign in to confirm" in err and "bot" in err
+
+
+def _youtube_bot_retry_opts(opts: dict[str, Any]) -> dict[str, Any]:
+    """Second-attempt options for a YouTube bot-verification failure.
+
+    The first attempt uses yt-dlp's default clients (with the bgutil PO-token
+    provider). When YouTube still demands sign-in, retry once with the
+    android_vr client, which does not need a PO token, and flip the cookie
+    state: a stale/flagged youtube.txt cookie can trigger the wall, while a
+    missing one can cause it on age-gated videos. So drop the cookie if one
+    was sent, or add the on-disk YouTube cookie if none was.
+    """
+    retry = dict(opts)
+    extractor_args = dict(retry.get("extractor_args") or {})
+    extractor_args["youtube"] = {"player_client": ["android_vr", "web_safari"]}
+    retry["extractor_args"] = extractor_args
+    if retry.get("cookiefile"):
+        retry.pop("cookiefile", None)
+    else:
+        cookie = find_cookie_file("youtube")
+        if cookie:
+            retry["cookiefile"] = str(cookie)
+    return retry
+
+
 def extract_spotify_metadata_sync(url: str) -> dict[str, Any]:
     """Fetch track or playlist/album metadata from Spotify public embeds/oembed."""
     clean_url = url.split("?")[0].rstrip("/")
@@ -669,6 +698,27 @@ def _probe_info_sync(url: str, cookie_file: str | None = None) -> DownloadInfo:
         if platform_key == "tiktok" and not info:
             log.info("trying_tiktok_probe_via_tikwm", url=url)
             info = _probe_tiktok_via_tikwm(url)
+
+        # 5. YouTube bot verification: retry once with the android_vr client
+        # and the cookie state flipped (see _youtube_bot_retry_opts).
+        if (
+            platform_key == "youtube"
+            and not info
+            and probe_error
+            and _is_youtube_bot_verification(probe_error)
+        ):
+            log.info("youtube_bot_verification_retry", url=url)
+            try:
+                with _make_ydl(_youtube_bot_retry_opts(opts)) as ydl_retry:
+                    info = ydl_retry.extract_info(url, download=False)
+                probe_error = None
+            except Exception as retry_exc:
+                probe_error = str(retry_exc)
+                log.warning(
+                    "youtube_bot_verification_retry_failed",
+                    url=url,
+                    error=probe_error[:300],
+                )
 
     # 3. Check gallery-dl compatibility if yt-dlp failed or gave no media
     is_gallery = False
@@ -992,12 +1042,14 @@ def _download_video_sync(
             "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
         )
 
+    platform_key, _, _ = detect_platform(url)
     opts = _build_ytdlp_opts(
         download=True,
         outtmpl=outtmpl,
         format_str=format_str,
         timeout=45,
         max_filesize=max_bytes,
+        platform_key=platform_key,
         cookie_file=cookie_file,
     )
     opts["merge_output_format"] = "mp4"
@@ -1006,6 +1058,22 @@ def _download_video_sync(
         with _make_ydl(opts) as ydl:
             ydl.download([url])
     except Exception as exc:
+        if platform_key == "youtube" and _is_youtube_bot_verification(str(exc)):
+            log.info("youtube_bot_verification_retry", url=url)
+            try:
+                with _make_ydl(_youtube_bot_retry_opts(opts)) as ydl_retry:
+                    ydl_retry.download([url])
+            except Exception as retry_exc:
+                raise ConversionError(
+                    "⚠️ یوتیوب برای این ویدیو درخواست تأیید هویت (Bot Verification) داده است."
+                ) from retry_exc
+            candidates = list(work_dir.glob("media.*"))
+            if not candidates:
+                candidates = [p for p in work_dir.glob("*") if p.is_file() and p.stat().st_size > 0]
+            if not candidates:
+                raise ConversionError("دانلود ویدیو ناموفق بود (فایلی ذخیره نشد).") from None
+            mp4s = [p for p in candidates if p.suffix.lower() == ".mp4"]
+            return _ensure_ios_compatibility_sync(mp4s[0] if mp4s else candidates[0], work_dir)
         is_tiktok = any(k in url.lower() for k in ("tiktok.com", "vm.tiktok", "vt.tiktok"))
         if is_tiktok:
             log.info("trying_tiktok_download_via_tikwm", url=url)
@@ -1119,6 +1187,7 @@ def _download_audio_sync(
         }
     ]
 
+    platform_key, _, _ = detect_platform(url)
     opts = _build_ytdlp_opts(
         download=True,
         outtmpl=outtmpl,
@@ -1126,6 +1195,7 @@ def _download_audio_sync(
         postprocessors=postprocessors,
         timeout=45,
         max_filesize=max_bytes,
+        platform_key=platform_key,
         cookie_file=cookie_file,
     )
     opts["postprocessor_args"] = {"FFmpegExtractAudio": ["-threads", "2"]}
@@ -1136,6 +1206,21 @@ def _download_audio_sync(
         with _make_ydl(opts) as ydl:
             ydl.download([url])
     except Exception as exc:
+        if platform_key == "youtube" and _is_youtube_bot_verification(str(exc)):
+            log.info("youtube_bot_verification_retry", url=url)
+            try:
+                with _make_ydl(_youtube_bot_retry_opts(opts)) as ydl_retry:
+                    ydl_retry.download([url])
+            except Exception as retry_exc:
+                raise ConversionError(
+                    "⚠️ یوتیوب برای این ویدیو درخواست تأیید هویت (Bot Verification) داده است."
+                ) from retry_exc
+            candidates = list(work_dir.glob("audio.mp3"))
+            if not candidates:
+                candidates = [p for p in work_dir.glob("*") if p.is_file() and p.stat().st_size > 0]
+            if not candidates:
+                raise ConversionError("استخراج صوت ناموفق بود.") from None
+            return candidates[0]
         err_str = str(exc).lower()
         if "login" in err_str or "empty media" in err_str or "redirect to login" in err_str:
             raise ConversionError(
