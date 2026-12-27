@@ -402,6 +402,18 @@ def _youtube_bot_retry_opts(opts: dict[str, Any]) -> dict[str, Any]:
             retry["cookiefile"] = str(cookie)
     return retry
 
+def _clear_partial_downloads(work_dir: Path) -> None:
+    """Remove partial files from a failed attempt before retrying.
+
+    yt-dlp can leave .part / fragment files (or even a truncated media
+    file) behind when YouTube's bot wall interrupts a download. Without
+    clearing them, the retry's output scan could pick up the partial file
+    from the first attempt and return it as if it were complete.
+    """
+    for partial in work_dir.glob("*"):
+        if partial.is_file():
+            partial.unlink(missing_ok=True)
+
 
 def extract_spotify_metadata_sync(url: str) -> dict[str, Any]:
     """Fetch track or playlist/album metadata from Spotify public embeds/oembed."""
@@ -1060,6 +1072,7 @@ def _download_video_sync(
     except Exception as exc:
         if platform_key == "youtube" and _is_youtube_bot_verification(str(exc)):
             log.info("youtube_bot_verification_retry", url=url)
+            _clear_partial_downloads(work_dir)
             try:
                 with _make_ydl(_youtube_bot_retry_opts(opts)) as ydl_retry:
                     ydl_retry.download([url])
@@ -1208,6 +1221,7 @@ def _download_audio_sync(
     except Exception as exc:
         if platform_key == "youtube" and _is_youtube_bot_verification(str(exc)):
             log.info("youtube_bot_verification_retry", url=url)
+            _clear_partial_downloads(work_dir)
             try:
                 with _make_ydl(_youtube_bot_retry_opts(opts)) as ydl_retry:
                     ydl_retry.download([url])
